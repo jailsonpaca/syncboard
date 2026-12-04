@@ -90,6 +90,9 @@ pub async fn save_config(
     if next.run_local_server {
         next.server_url = format!("http://127.0.0.1:{}", next.port);
     }
+    if next.server_url != prev.server_url {
+        next.server_hostname = None;
+    }
     if let Some(name) = cfg.device_name {
         let trimmed = name.trim().to_string();
         if !trimmed.is_empty() {
@@ -220,6 +223,7 @@ pub async fn join_with_code(
         let mut cfg = shared.config.lock().unwrap();
         cfg.run_local_server = false;
         cfg.server_url = server_url.clone();
+        cfg.server_hostname = None;
         let _ = persist_config(&shared.config_path, &cfg);
     }
     restart_network_services(app, Arc::clone(&shared)).await;

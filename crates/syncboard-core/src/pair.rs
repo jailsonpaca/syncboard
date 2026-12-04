@@ -417,6 +417,22 @@ pub async fn discover_by_code(code: &str, timeout: Duration) -> Result<PairJoinR
     }
 }
 
+/// URLs candidatas do servidor com este nome, entre os descobertos na rede.
+pub fn urls_for_hostname(servers: &[DiscoveredServer], hostname: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for server in servers {
+        if !server.hostname.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(hostname)) {
+            continue;
+        }
+        for url in std::iter::once(&server.server_url).chain(server.urls.iter().flatten()) {
+            if !out.contains(url) {
+                out.push(url.clone());
+            }
+        }
+    }
+    out
+}
+
 pub async fn discover_servers(timeout: Duration) -> Vec<DiscoveredServer> {
     let found = Arc::new(Mutex::new(HashMap::<String, DiscoveredServer>::new()));
 
@@ -464,7 +480,7 @@ pub async fn discover_servers(timeout: Duration) -> Vec<DiscoveredServer> {
     let f_http = Arc::clone(&found);
     let http_task = tokio::spawn(async move {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(300))
+            .timeout(Duration::from_millis(1000))
             .build()
             .ok();
         let Some(client) = client else { return };
@@ -563,4 +579,29 @@ fn merge_server(
             urls,
         },
     );
+}
+
+#[cfg(test)]
+mod rediscovery_tests {
+    use super::*;
+
+    fn server(url: &str, hostname: Option<&str>) -> DiscoveredServer {
+        DiscoveredServer {
+            server_url: url.to_string(),
+            code: None,
+            hostname: hostname.map(str::to_string),
+            urls: Some(vec![url.to_string()]),
+        }
+    }
+
+    #[test]
+    fn only_returns_urls_of_the_known_hostname() {
+        let found = [
+            server("http://10.0.0.5:8787", Some("outro.local")),
+            server("http://10.0.0.9:8787", Some("Mac.local")),
+            server("http://10.0.0.7:8787", None),
+        ];
+        assert_eq!(urls_for_hostname(&found, "mac.local"), vec!["http://10.0.0.9:8787"]);
+        assert!(urls_for_hostname(&found, "sumido.local").is_empty());
+    }
 }

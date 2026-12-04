@@ -129,6 +129,9 @@ pub struct DesktopConfig {
     pub auto_update: bool,
     pub port: u16,
     pub hotkey: String,
+    /// Nome do servidor remoto, aprendido ao conectar; usado para reencontrá-lo se o IP mudar.
+    #[serde(default)]
+    pub server_hostname: Option<String>,
 }
 
 impl Default for DesktopConfig {
@@ -147,6 +150,7 @@ impl Default for DesktopConfig {
             auto_update: true,
             port: 8787,
             hotkey: "Alt+V".to_string(),
+            server_hostname: None,
         }
     }
 }

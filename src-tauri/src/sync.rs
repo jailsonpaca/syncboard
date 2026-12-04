@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use syncboard_core::http::{create_router, AppState, ServerPaths};
 use syncboard_core::models::{ClipItem, ItemType, WsMessage};
-use syncboard_core::pair::PairService;
+use syncboard_core::pair::{discover_servers, urls_for_hostname, PairService};
 use syncboard_core::store::CreateItemInput;
 use tauri::AppHandle;
 use tokio::sync::watch;
@@ -23,6 +23,7 @@ use crate::clipboard::{
     reveal_file_in_folder, simulate_paste_with_retry, write_clipboard_files, write_clipboard_image,
     write_clipboard_text, ClipboardCapture,
 };
+use crate::config::save_config;
 use crate::state::AppShared;
 use crate::tray::refresh_tray_menu;
 use crate::windows::close_compact_window;
@@ -141,6 +142,9 @@ async fn start_embedded_server(app: AppHandle, shared: Arc<AppShared>, port: u16
 const WS_PING_EVERY: Duration = Duration::from_secs(20);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Falhas seguidas até procurar o servidor na rede, e de quantas em quantas repetir a busca.
+const REDISCOVER_AFTER: u32 = 3;
+const REDISCOVER_EVERY: u32 = 10;
 
 fn start_remote_ws_client(app: AppHandle, shared: Arc<AppShared>) {
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -148,6 +152,7 @@ fn start_remote_ws_client(app: AppHandle, shared: Arc<AppShared>) {
 
     tokio::spawn(async move {
         let mut was_connected = false;
+        let mut failures: u32 = 0;
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -159,6 +164,8 @@ fn start_remote_ws_client(app: AppHandle, shared: Arc<AppShared>) {
                     tracing::info!("[ws] conectado em {ws_url}");
                     shared.connected.store(true, Ordering::Relaxed);
                     was_connected = true;
+                    failures = 0;
+                    tokio::spawn(remember_server_hostname(Arc::clone(&shared)));
                     refresh_tray_menu(&app, &shared);
                     flush_pending_publish(&app, &shared);
 
@@ -231,6 +238,14 @@ fn start_remote_ws_client(app: AppHandle, shared: Arc<AppShared>) {
                 }
             }
 
+            if !shared.connected.load(Ordering::Relaxed) {
+                failures = failures.saturating_add(1);
+                if failures >= REDISCOVER_AFTER && (failures - REDISCOVER_AFTER) % REDISCOVER_EVERY == 0 {
+                    rediscover_server(&shared).await;
+                    if *stop_rx.borrow() { break; }
+                }
+            }
+
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() { break; }
@@ -239,6 +254,63 @@ fn start_remote_ws_client(app: AppHandle, shared: Arc<AppShared>) {
             }
         }
     });
+}
+
+/// Guarda o nome do servidor conectado.
+async fn remember_server_hostname(shared: Arc<AppShared>) {
+    let url = shared.get_config().server_url;
+    let Ok(res) = http_client()
+        .get(format!("{}/pair", shared.api_base()))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return;
+    };
+    let Ok(info) = res.json::<serde_json::Value>().await else { return };
+    let Some(hostname) = info.get("hostname").and_then(|v| v.as_str()) else { return };
+
+    let mut cfg = shared.config.lock().unwrap();
+    // A URL pode ter mudado enquanto a resposta vinha.
+    if cfg.server_url != url || cfg.server_hostname.as_deref() == Some(hostname) {
+        return;
+    }
+    cfg.server_hostname = Some(hostname.to_string());
+    if let Err(e) = save_config(&shared.config_path, &cfg) {
+        tracing::warn!("[sync] não foi possível salvar o nome do servidor: {e}");
+    }
+}
+
+/// Procura na rede o servidor conhecido (IP pode ter mudado via DHCP) e atualiza a URL.
+async fn rediscover_server(shared: &Arc<AppShared>) {
+    let cfg = shared.get_config();
+    let Some(hostname) = cfg.server_hostname else { return };
+    let found = discover_servers(Duration::from_secs(8)).await;
+    for url in urls_for_hostname(&found, &hostname) {
+        if url == cfg.server_url {
+            continue;
+        }
+        let alive = http_client()
+            .get(format!("{url}/api/health"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !alive {
+            continue;
+        }
+        let mut current = shared.config.lock().unwrap();
+        if current.server_url != cfg.server_url || current.run_local_server {
+            return;
+        }
+        tracing::info!("[sync] servidor {hostname} mudou de {} para {url}", current.server_url);
+        current.server_url = url;
+        if let Err(e) = save_config(&shared.config_path, &current) {
+            tracing::warn!("[sync] não foi possível salvar a nova URL: {e}");
+        }
+        return;
+    }
+    tracing::debug!("[sync] servidor {hostname} não encontrado na rede");
 }
 
 async fn handle_incoming_ws_message(app: &AppHandle, shared: &Arc<AppShared>, msg: WsMessage) {
